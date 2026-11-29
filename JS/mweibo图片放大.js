@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         mweibo图片放大
 // @namespace    https://github.com/yourname/weibo-img-big
-// @version      1.1.0
-// @description  放大微博正文/评论中的图片，自动替换为高清原图，支持动态加载
+// @version      1.5.0
+// @description  放大微博图片，自动替换高清原图，按图片数量自动分列，兼容无类名 li
 // @author       you
 // @match        https://m.weibo.cn/*
 // @grant        none
@@ -14,14 +14,25 @@
 
   /* ================= 可调参数 ================= */
   const CONFIG = {
-    columns: 2,            // 每行图片列数：1/2/3/4
-    hdLevel: 'mw690',      // 高清图源：large | mw690 | original
+    autoColumns: true,   // true=按图片数量自动分列；false=固定用 columns
+    columns: 3,          // autoColumns=false 时生效
+
+    // 图片数量 → 列数 的映射，按需修改
+    getColumns: function (n) {
+      if (n <= 2) return 1;   // 1-2 张：全宽
+      if (n <= 6) return 2;   // 3-6 张：两列
+      return 3;               // 7 张以上：三列
+    },
+
+    // 高清图源：可选 'large' | 'mw690' | 'original'
+    hdLevel: 'mw690',
     borderRadius: '8px',
-    objectFit: 'contain',  // contain 完整显示 | cover 裁剪填充
-    considerDPR: true,     // true = 按 devicePixelRatio 折算，高清屏也不会模糊
+    objectFit: 'contain',
+    considerDPR: true,
+    debug: true,
   };
 
-  /* ================= 1. 注入样式 ================= */
+  /* ================= 1. 样式 ================= */
   const STYLE_ID = 'wb-img-big-style';
   let styleEl = document.getElementById(STYLE_ID);
   if (!styleEl) {
@@ -29,12 +40,6 @@
     styleEl.id = STYLE_ID;
     (document.head || document.documentElement).appendChild(styleEl);
   }
-
-  const colWidth =
-    CONFIG.columns === 1 ? '100%' :
-      CONFIG.columns === 2 ? 'calc(50% - 3px)' :
-        CONFIG.columns === 3 ? 'calc(33.33% - 4px)' :
-          'calc(25% - 5px)';
 
   styleEl.textContent = `
     .weibo-media .m-auto-list {
@@ -44,18 +49,29 @@
       width: 100% !important;
       padding: 8px 0 !important;
     }
-    .weibo-media .m-auto-list > li.m-auto-box2 {
-      width: ${colWidth} !important;
-      flex: 0 0 ${colWidth} !important;
+    /* 关键：只认脚本打的 wb-img-li，不依赖微博类名 */
+    .weibo-media .m-auto-list > li.wb-img-li {
+      min-width: 0 !important;
       margin: 0 !important;
       float: none !important;
+      display: block !important;
+      position: relative !important;
     }
-    .weibo-media .m-auto-list > li.m-auto-box2:only-child {
-      width: 100% !important;
-      flex-basis: 100% !important;
+    .weibo-media .m-auto-list[data-wb-cols="1"] > li.wb-img-li {
+      width: 100% !important; flex: 0 0 100% !important; max-width: 100% !important;
     }
+    .weibo-media .m-auto-list[data-wb-cols="2"] > li.wb-img-li {
+      width: calc(50% - 3px) !important; flex: 0 0 calc(50% - 3px) !important; max-width: calc(50% - 3px) !important;
+    }
+    .weibo-media .m-auto-list[data-wb-cols="3"] > li.wb-img-li {
+      width: calc(33.33% - 4px) !important; flex: 0 0 calc(33.33% - 4px) !important; max-width: calc(33.33% - 4px) !important;
+    }
+    .weibo-media .m-auto-list[data-wb-cols="4"] > li.wb-img-li {
+      width: calc(25% - 5px) !important; flex: 0 0 calc(25% - 5px) !important; max-width: calc(25% - 5px) !important;
+    }
+    /* 兼容 4-3 / square 等所有 imghold 变体 */
     .weibo-media .m-img-box,
-    .weibo-media .m-img-box.m-imghold-4-3 {
+    .weibo-media .m-img-box[class*="m-imghold"] {
       width: 100% !important;
       height: auto !important;
       padding-bottom: 0 !important;
@@ -63,14 +79,13 @@
       border-radius: ${CONFIG.borderRadius} !important;
       overflow: hidden !important;
     }
-    .weibo-media .m-img-box > img.f-bg-img,
-    .weibo-media .m-img-box > img {
+    .weibo-media .m-auto-list img {
       position: static !important;
       display: block !important;
-      width: 100% !important;      /* 大图填满容器 */
+      width: 100% !important;
       height: auto !important;
       max-height: none !important;
-      margin: 0 auto !important;   /* 小图居中 */
+      margin: 0 auto !important;
       object-fit: ${CONFIG.objectFit} !important;
       border-radius: ${CONFIG.borderRadius} !important;
     }
@@ -81,7 +96,38 @@
     }
   `;
 
-  /* ================= 2. 缩略图换高清 ================= */
+  /* ================= 2. 标记 li + 按数量写列数 ================= */
+  function markLis(ul) {
+    // 只标记含图片的 li，避免误伤
+    ul.querySelectorAll(':scope > li').forEach(function (li) {
+      if (li.querySelector('img, .m-img-box')) li.classList.add('wb-img-li');
+    });
+  }
+
+  function applyCols(ul) {
+    if (!ul) return;
+    markLis(ul);
+
+    const lis = ul.querySelectorAll(':scope > li.wb-img-li');
+    const n = lis.length;
+    if (!n) {
+      ul.removeAttribute('data-wb-cols');
+      return;
+    }
+
+    const cols = CONFIG.autoColumns ? CONFIG.getColumns(n) : CONFIG.columns;
+    const colsStr = String(cols);
+    if (ul.getAttribute('data-wb-cols') !== colsStr) {
+      ul.setAttribute('data-wb-cols', colsStr);
+    }
+    ul.dataset.wbImgCount = n;
+  }
+
+  function runCols(root) {
+    (root || document).querySelectorAll('.weibo-media .m-auto-list').forEach(applyCols);
+  }
+
+  /* ================= 3. 高清替换 ================= */
   const HD_RULES = [
     [/\/orj360\//g, `/${CONFIG.hdLevel}/`],
     [/\/orj1080\//g, `/${CONFIG.hdLevel}/`],
@@ -98,20 +144,18 @@
     return out;
   }
 
-  /* ================= 3. 限制显示宽度 ≤ 图片分辨率 ================= */
+  /* ================= 4. 不超分辨率 ================= */
   function limitToNatural(img) {
     if (!img || !img.naturalWidth) return;
     const dpr = CONFIG.considerDPR ? (window.devicePixelRatio || 1) : 1;
     const maxW = Math.floor(img.naturalWidth / dpr);
-    // 用 !important 设置，避免被微博自带样式覆盖
     img.style.setProperty('max-width', maxW + 'px', 'important');
   }
-
   function watchSize(img) {
     if (!img || img.dataset.wbSizeWatched) return;
     img.dataset.wbSizeWatched = '1';
     const apply = () => limitToNatural(img);
-    img.addEventListener('load', apply);       // 每次加载（含换高清后）都重算
+    img.addEventListener('load', apply);
     if (img.complete && img.naturalWidth) apply();
   }
 
@@ -124,10 +168,7 @@
       if (hd && hd !== raw) img.setAttribute('src', hd);
       ['data-src', 'data-original', 'data-actualsrc'].forEach(function (attr) {
         const v = img.getAttribute(attr);
-        if (v) {
-          const h = toHD(v);
-          if (h !== v) img.setAttribute(attr, h);
-        }
+        if (v) { const h = toHD(v); if (h !== v) img.setAttribute(attr, h); }
       });
     }
     watchSize(img);
@@ -135,28 +176,59 @@
 
   function run(root) {
     (root || document).querySelectorAll('.weibo-media img, .comment-con-img img').forEach(upgrade);
+    runCols(root);
   }
-
   run();
 
-  /* ================= 4. 监听动态加载 ================= */
+  /* ================= 5. 动态监听 ================= */
   if (window.__wbImgBigObserver) window.__wbImgBigObserver.disconnect();
   const mo = new MutationObserver(function (muts) {
+    const touchedUls = new Set();
     muts.forEach(function (m) {
       m.addedNodes.forEach(function (n) {
         if (n.nodeType !== 1) return;
         if (n.matches && n.matches('img')) upgrade(n);
         if (n.querySelectorAll) run(n);
+
+        if (n.matches && n.matches('.m-auto-list')) touchedUls.add(n);
+        if (n.matches && n.matches('li')) {
+          const ul = n.closest('.m-auto-list');
+          if (ul) touchedUls.add(ul);
+        }
+        if (n.querySelectorAll) {
+          n.querySelectorAll('.m-auto-list').forEach(ul => touchedUls.add(ul));
+          n.querySelectorAll('li').forEach(li => {
+            const ul = li.closest('.m-auto-list');
+            if (ul) touchedUls.add(ul);
+          });
+        }
       });
+      if (m.target && m.target.closest) {
+        const ul = m.target.closest('.m-auto-list');
+        if (ul) touchedUls.add(ul);
+      }
     });
+    touchedUls.forEach(applyCols);
   });
   mo.observe(document.body, { childList: true, subtree: true });
   window.__wbImgBigObserver = mo;
 
-  // 窗口尺寸 / DPR 变化时重算
   window.addEventListener('resize', function () {
     document.querySelectorAll('.weibo-media img').forEach(limitToNatural);
   });
 
-  console.log('[微博图片放大] 已生效，显示尺寸不超过图片分辨率 ✅');
+  /* ================= 6. 诊断 ================= */
+  if (CONFIG.debug) {
+    setTimeout(function () {
+      const uls = document.querySelectorAll('.weibo-media .m-auto-list');
+      console.log('%c[微博图片放大] 诊断 v1.5', 'color:#ff8200;font-weight:bold');
+      uls.forEach(function (ul, i) {
+        if (i >= 5) return;
+        const n = ul.querySelectorAll(':scope > li.wb-img-li').length;
+        console.log(`  ul[${i}] 图片数量=${n} → data-wb-cols=${ul.getAttribute('data-wb-cols')}`);
+      });
+    }, 1500);
+  }
+
+  console.log('[微博图片放大] 已生效 ✅ v1.5');
 })();
