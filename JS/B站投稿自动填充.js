@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站投稿自动填充
 // @namespace    local.bili.upload.autofill
-// @version      1.2.0
+// @version      1.3.0
 // @description  在 B站创作中心投稿页，按指定 BV 号自动填充相同的标题、简介、标签
 // @match        https://member.bilibili.com/*
 // @grant        none
@@ -33,7 +33,9 @@
  *      仅当找不到挂载点时才退回模拟输入（逐个），且该路径会等你停手、保留你输入到一半的文本；
  *   4) 逐标签独立填充：任一标签失败/异常只记入跳过列表，不影响后续标签与标题/简介；
  *      填充期间按钮变为「停止填充」，可随时中止；
- *   5) 视频页上的 BGM/音乐关联标签（如「发现《xxx》」）不属于普通标签接口，不会被填充。
+ *   5) 视频页上的 BGM/音乐关联标签（如「发现《xxx》」）不属于普通标签接口，不会被填充；
+ *   6) 可选把分区改成音乐区（面板下拉：音乐综合/原创音乐/翻唱/VOCALOID·UTAU/演奏/MV/音乐现场，
+ *      选「不修改分区」则跳过）；走真实下拉点选（一级「音乐」→ 二级），回读分区显示校验。
  */
 
 (function () {
@@ -957,6 +959,127 @@
         };
     }
 
+    // ---------------- 分区 ----------------
+    var PARTITION_FIRST = '音乐';
+
+    function findPartitionController() {
+        var items = Array.prototype.slice.call(document.querySelectorAll('.form-item'));
+        for (var i = 0; i < items.length; i++) {
+            var h = items[i].querySelector('.section-title-content-main');
+            if (!h || h.textContent.replace(/\s/g, '') !== '分区') continue;
+            var ctrl = items[i].querySelector('.select-controller');
+            if (ctrl) return ctrl;
+        }
+        return null;
+    }
+
+    function partitionDisplay(ctrl) {
+        var el = ctrl && ctrl.querySelector('.select-item-cont');
+        return el ? (el.textContent || '').trim() : '';
+    }
+
+    function visibleDropPanel() {
+        var panels = Array.prototype.slice.call(document.querySelectorAll('.drop-container'));
+        for (var i = 0; i < panels.length; i++) {
+            // getClientRects 对 position:fixed 的下拉同样有效（offsetParent 会是 null）
+            if (panels[i].getClientRects().length > 0) return panels[i];
+        }
+        return panels[0] || null;
+    }
+
+    function textOf(el) {
+        return el ? (el.textContent || '').replace(/\s/g, '') : '';
+    }
+
+    // 点击最内层子元素，事件冒泡到项本身，兼容处理器挂在内层或外层的写法
+    function fireClickDeep(item, innerSel) {
+        fireClick(item.querySelector(innerSel) || item);
+    }
+
+    function fireHover(el) {
+        ['mouseenter', 'mouseover', 'mousemove'].forEach(function (t) {
+            el.dispatchEvent(new MouseEvent(t, { bubbles: t !== 'mouseenter', cancelable: true, view: window }));
+        });
+    }
+
+    function closeDrop() {
+        try {
+            document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+            document.body.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+        } catch (e) { /* ignore */ }
+    }
+
+    // 分区→音乐：点开下拉 → 一级「音乐」→ 二级 subName，回读显示文字校验
+    async function setPartition(subName) {
+        var ctrl = findPartitionController();
+        if (!ctrl) return { ok: false, msg: '分区: 未找到选择器' };
+        var cur = partitionDisplay(ctrl);
+        if (cur === subName) {
+            log('分区已是目标：', subName);
+            return { ok: true, msg: '分区: ' + cur + '（已是）' };
+        }
+
+        var panel = visibleDropPanel();
+        if (!panel || !panel.querySelector('.drop-f-item')) {
+            fireClick(ctrl);
+            await sleep(350);
+            panel = visibleDropPanel();
+        }
+        if (!panel || !panel.querySelector('.drop-f-item')) {
+            closeDrop();
+            return { ok: false, msg: '分区: 下拉面板未打开' };
+        }
+
+        // 一级分区
+        var fItems = Array.prototype.slice.call(panel.querySelectorAll('.drop-f-item'));
+        var fHit = null;
+        for (var i = 0; i < fItems.length; i++) {
+            var ft = textOf(fItems[i].querySelector('.f-item-content') || fItems[i]);
+            if (ft === PARTITION_FIRST) { fHit = fItems[i]; break; }
+        }
+        if (!fHit) {
+            log('一级分区未找到「音乐」，现有：', fItems.map(function (el) {
+                return textOf(el.querySelector('.f-item-content') || el);
+            }));
+            closeDrop();
+            return { ok: false, msg: '分区: 找不到「音乐」' };
+        }
+        if (!fHit.classList.contains('drop-f-item-selected')) {
+            fireHover(fHit);
+            fireClickDeep(fHit, '.f-item-content');
+            await sleep(420);
+        }
+
+        // 二级分区
+        var tItems = Array.prototype.slice.call(panel.querySelectorAll('.drop-t-item'));
+        var subHit = null;
+        for (var j = 0; j < tItems.length; j++) {
+            var mt = textOf(tItems[j].querySelector('.item-main') || tItems[j]);
+            if (mt === subName) { subHit = tItems[j]; break; }
+        }
+        if (!subHit) {
+            log('二级分区未找到「' + subName + '」，现有：', tItems.map(function (el) {
+                return textOf(el.querySelector('.item-main') || el);
+            }));
+            closeDrop();
+            return { ok: false, msg: '分区: 「音乐」下找不到「' + subName + '」' };
+        }
+        fireClickDeep(subHit, '.item-main');
+        await sleep(420);
+
+        var now = partitionDisplay(ctrl);
+        if (now.indexOf(subName) >= 0) {
+            log('分区已设为：', now);
+            return { ok: true, msg: '分区: ' + now };
+        }
+        if (now.indexOf(PARTITION_FIRST) >= 0) {
+            log('分区已切到音乐区（显示：' + now + '），二级未确认');
+            return { ok: true, msg: '分区: ' + now };
+        }
+        closeDrop();
+        return { ok: false, msg: '分区: 设置后显示仍为「' + now + '」' };
+    }
+
     // ---------------- 表单等待 ----------------
     function waitForForm() {
         return new Promise(function (resolve) {
@@ -1019,9 +1142,22 @@
             '<label style="display:flex;align-items:center;gap:6px;margin:8px 0;cursor:pointer;user-select:none">' +
             '  <input id="' + PANEL_ID + '-clear" type="checkbox" checked> 先清空已有标签（取消勾选则只补全、不覆盖）' +
             '</label>' +
+            '<label style="display:flex;align-items:center;gap:6px;margin:8px 0">' +
+            '  <span style="white-space:nowrap;color:#61666d">分区</span>' +
+            '  <select id="' + PANEL_ID + '-partition" style="flex:1;min-width:0;padding:4px 6px;border:1px solid #dcdfe6;border-radius:6px;background:#fff;font-size:13px">' +
+            '    <option value="音乐综合">音乐 · 音乐综合</option>' +
+            '    <option value="原创音乐">音乐 · 原创音乐</option>' +
+            '    <option value="翻唱">音乐 · 翻唱</option>' +
+            '    <option value="VOCALOID·UTAU">音乐 · VOCALOID·UTAU</option>' +
+            '    <option value="演奏">音乐 · 演奏</option>' +
+            '    <option value="MV">音乐 · MV</option>' +
+            '    <option value="音乐现场">音乐 · 音乐现场</option>' +
+            '    <option value="">不修改分区</option>' +
+            '  </select>' +
+            '</label>' +
             '<button id="' + PANEL_ID + '-run" ' +
             '  style="width:100%;padding:8px 0;border:0;border-radius:6px;background:#00a1d6;color:#fff;cursor:pointer;font-size:14px">' +
-            '  填充标题 / 简介 / 标签' +
+            '  填充标题 / 简介 / 标签 / 分区' +
             '</button>' +
             '<div id="' + PANEL_ID + '-status" style="margin-top:8px;min-height:38px;word-break:break-all;color:#555">' +
             '  输入 BV 号后点击填充' +
@@ -1047,7 +1183,7 @@
     function setRunButton(isRunning) {
         var btn = document.getElementById(PANEL_ID + '-run');
         if (!btn) return;
-        btn.textContent = isRunning ? '停止填充' : '填充标题 / 简介 / 标签';
+        btn.textContent = isRunning ? '停止填充' : '填充标题 / 简介 / 标签 / 分区';
         btn.style.background = isRunning ? '#d33' : '#00a1d6';
     }
 
@@ -1061,6 +1197,7 @@
         if (!panel) return;
         var raw = panel.querySelector('#' + PANEL_ID + '-bv').value;
         var clearFirst = panel.querySelector('#' + PANEL_ID + '-clear').checked;
+        var partitionName = panel.querySelector('#' + PANEL_ID + '-partition').value;
         var bvid = parseBvid(raw);
 
         if (!bvid) {
@@ -1127,12 +1264,28 @@
                     r3 = { ok: false, added: [], skipped: [], msg: '标签填充异常: ' + ((e && e.message) || e) };
                 }
 
+                // 分区：放最后做，下拉面板不会挡住前面步骤
+                var r4 = { ok: true, msg: '' };
+                if (partitionName) {
+                    if (!stopRequested && await waitUserIdle('分区设置')) {
+                        try {
+                            r4 = await setPartition(partitionName);
+                        } catch (e) {
+                            log('分区设置异常：', e);
+                            r4 = { ok: false, msg: '分区设置异常: ' + ((e && e.message) || e) };
+                        }
+                    } else {
+                        r4 = { ok: false, msg: '分区未设置（已停止）' };
+                    }
+                }
+
                 var lines = [];
                 lines.push(r1.msg + (r1.truncated ? '（标题超 80 字已截断）' : ''));
                 lines.push(p2.msg);
                 lines.push(r3.msg + (r3.added && r3.added.length ? '：' + r3.added.join('、') : ''));
                 if (r3.skipped && r3.skipped.length) lines.push('跳过：' + r3.skipped.join('、'));
-                var ok = r1.ok && p2.ok && r3.ok;
+                if (r4.msg) lines.push(r4.msg);
+                var ok = r1.ok && p2.ok && r3.ok && r4.ok;
                 setStatus(lines.join(' | '), ok ? 'ok' : 'error');
             } catch (e) {
                 setStatus('失败：' + ((e && e.message) || e), 'error');
