@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         mweibo图片放大
 // @namespace    https://github.com/yourname/weibo-img-big
-// @version      1.8.2
-// @description  放大微博图片，自动替换高清原图，按数量自动分列，修复 single-img 截断，新增列数调节面板（图片数≤1时自动隐藏且强制1列）
+// @version      1.8.3
+// @description  放大微博图片，自动替换高清原图，按数量自动分列，修复 single-img 截断，新增列数调节面板（图片数≤1时隐藏且强制1列，排除 pswp 放大查看器）
 // @author       you
 // @match        https://m.weibo.cn/*
 // @grant        none
@@ -17,6 +17,7 @@
     autoColumns: true,
     columns: 3,
     getColumns: function (n) {
+      if (n <= 1) return 1;
       if (n <= 2) return 1;
       if (n <= 6) return 2;
       return 3;
@@ -50,6 +51,11 @@
     } catch (e) {}
   }
   loadConfig();
+
+  /* ================= 0. 排除 Photoswipe 放大查看器 ================= */
+  function isInPswp(el) {
+    return !!(el && el.closest && el.closest('.pswp'));
+  }
 
   /* ================= 1. 样式 ================= */
   const STYLE_ID = 'wb-img-big-style';
@@ -296,13 +302,14 @@
 
   /* ================= 4. 不超分辨率 ================= */
   function limitToNatural(img) {
-    if (!img || !img.naturalWidth) return;
+    // 排除 pswp 放大查看器：它需要自己控制尺寸
+    if (!img || !img.naturalWidth || isInPswp(img)) return;
     const dpr = CONFIG.considerDPR ? (window.devicePixelRatio || 1) : 1;
     const maxW = Math.floor(img.naturalWidth / dpr);
     img.style.setProperty('max-width', maxW + 'px', 'important');
   }
   function watchSize(img) {
-    if (!img || img.dataset.wbSizeWatched) return;
+    if (!img || isInPswp(img) || img.dataset.wbSizeWatched) return;
     img.dataset.wbSizeWatched = '1';
     const apply = () => limitToNatural(img);
     img.addEventListener('load', apply);
@@ -310,7 +317,8 @@
   }
 
   function upgrade(img) {
-    if (!img) return;
+    // 排除 pswp 放大查看器：不替换 src、不加 max-width
+    if (!img || isInPswp(img)) return;
     if (!img.dataset.hdDone) {
       img.dataset.hdDone = '1';
       const raw = img.getAttribute('src') || '';
@@ -514,7 +522,7 @@
   if (CONFIG.debug) {
     setTimeout(function () {
       const singles = document.querySelectorAll('.weibo-media .single-img');
-      console.log('%c[微博图片放大] 诊断 v1.8.2', 'color:#ff8200;font-weight:bold');
+      console.log('%c[微博图片放大] 诊断 v1.8.3', 'color:#ff8200;font-weight:bold');
       console.log('  单图容器数量:', singles.length);
       singles.forEach(function (el, i) {
         if (i >= 3) return;
@@ -524,5 +532,5 @@
     }, 1500);
   }
 
-  console.log('[微博图片放大] 已生效 ✅ v1.8.2');
+  console.log('[微博图片放大] 已生效 ✅ v1.8.3');
 })();
