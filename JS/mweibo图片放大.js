@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         mweibo图片放大
 // @namespace    https://github.com/yourname/weibo-img-big
-// @version      1.7.0
-// @description  放大微博图片，自动替换高清原图，按数量自动分列，修复 single-img 截断
+// @version      1.8.0
+// @description  放大微博图片，自动替换高清原图，按数量自动分列，修复 single-img 截断，新增列数调节面板
 // @author       you
 // @match        https://m.weibo.cn/*
 // @grant        none
@@ -32,6 +32,28 @@
     singleImgFull: true,   // 单图是否撑满容器宽度
     debug: false,
   };
+
+  /* ================= 配置持久化 ================= */
+  const SAVE_KEY = 'wb-img-big-cfg';
+  const POS_KEY  = 'wb-img-big-pos';
+  const FOLD_KEY = 'wb-img-big-fold';
+
+  function loadConfig() {
+    try {
+      const s = JSON.parse(localStorage.getItem(SAVE_KEY) || '{}');
+      if (typeof s.autoColumns === 'boolean') CONFIG.autoColumns = s.autoColumns;
+      if (Number.isFinite(s.columns)) CONFIG.columns = Math.min(4, Math.max(1, s.columns));
+    } catch (e) {}
+  }
+  function saveConfig() {
+    try {
+      localStorage.setItem(SAVE_KEY, JSON.stringify({
+        autoColumns: CONFIG.autoColumns,
+        columns: CONFIG.columns
+      }));
+    } catch (e) {}
+  }
+  loadConfig();
 
   /* ================= 1. 样式 ================= */
   const STYLE_ID = 'wb-img-big-style';
@@ -132,6 +154,90 @@
       max-width: 100% !important;
       height: auto !important;
       border-radius: 6px !important;
+    }
+
+    /* ============================================================
+       列数调节面板
+       ============================================================ */
+    #wb-img-big-panel {
+      position: fixed;
+      right: 10px;
+      bottom: 90px;
+      z-index: 2147483000;
+      background: rgba(28, 28, 30, 0.94);
+      color: #fff;
+      border-radius: 10px;
+      font: 12px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+    }
+    #wb-img-big-panel .wbp-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 8px 6px 10px;
+      background: rgba(255, 255, 255, 0.08);
+      cursor: move;
+      touch-action: none;
+      font-weight: 600;
+      letter-spacing: .3px;
+      white-space: nowrap;
+    }
+    #wb-img-big-panel .wbp-toggle {
+      width: 18px;
+      height: 18px;
+      line-height: 17px;
+      text-align: center;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.16);
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 700;
+      flex: 0 0 auto;
+    }
+    #wb-img-big-panel .wbp-toggle:hover {
+      background: rgba(255, 255, 255, 0.28);
+    }
+    #wb-img-big-panel .wbp-body {
+      display: flex;
+      gap: 6px;
+      padding: 8px 10px 10px;
+    }
+    #wb-img-big-panel .wbp-body button {
+      min-width: 30px;
+      height: 26px;
+      padding: 0 7px;
+      margin: 0;
+      border: 0 !important;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.13) !important;
+      color: #fff !important;
+      font: inherit;
+      font-size: 12px;
+      line-height: 26px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+      outline: none;
+    }
+    #wb-img-big-panel .wbp-body button:hover {
+      background: rgba(255, 255, 255, 0.25) !important;
+    }
+    #wb-img-big-panel .wbp-body button.wbp-active {
+      background: #ff8200 !important;
+      color: #fff !important;
+      font-weight: 700;
+    }
+    #wb-img-big-panel.wbp-collapsed .wbp-body {
+      display: none;
+    }
+    #wb-img-big-panel.wbp-dragging {
+      opacity: 0.9;
     }
   `;
 
@@ -248,11 +354,155 @@
     document.querySelectorAll('.weibo-media img').forEach(limitToNatural);
   });
 
-  /* ================= 6. 诊断 ================= */
+  /* ================= 6. 列数调节面板 UI ================= */
+  function buildPanel() {
+    if (document.getElementById('wb-img-big-panel')) return;
+
+    const panel = document.createElement('div');
+    panel.id = 'wb-img-big-panel';
+    panel.innerHTML = `
+      <div class="wbp-head">
+        <span>图片列数</span>
+        <span class="wbp-toggle" title="折叠 / 展开">−</span>
+      </div>
+      <div class="wbp-body">
+        <button type="button" data-wbp-mode="auto" title="按图片数量自动分列">自动</button>
+        <button type="button" data-wbp-mode="1">1</button>
+        <button type="button" data-wbp-mode="2">2</button>
+        <button type="button" data-wbp-mode="3">3</button>
+        <button type="button" data-wbp-mode="4">4</button>
+      </div>
+    `;
+    document.body.appendChild(panel);
+
+    const head   = panel.querySelector('.wbp-head');
+    const toggle = panel.querySelector('.wbp-toggle');
+    const body   = panel.querySelector('.wbp-body');
+
+    /* --- 状态同步 --- */
+    function syncUI() {
+      panel.querySelectorAll('button[data-wbp-mode]').forEach(function (btn) {
+        const m = btn.dataset.wbpMode;
+        const active = (m === 'auto')
+          ? CONFIG.autoColumns
+          : (!CONFIG.autoColumns && CONFIG.columns === Number(m));
+        btn.classList.toggle('wbp-active', active);
+      });
+    }
+
+    /* --- 切换模式 --- */
+    function setMode(mode) {
+      if (mode === 'auto') {
+        CONFIG.autoColumns = true;
+      } else {
+        CONFIG.autoColumns = false;
+        CONFIG.columns = Math.min(4, Math.max(1, Number(mode) || 1));
+      }
+      saveConfig();
+      syncUI();
+      runCols();          // 立即重排全部已渲染的图片列表
+    }
+
+    body.addEventListener('click', function (e) {
+      const btn = e.target.closest('button[data-wbp-mode]');
+      if (!btn) return;
+      setMode(btn.dataset.wbpMode);
+    });
+
+    /* --- 折叠 --- */
+    let collapsed = false;
+    try { collapsed = localStorage.getItem(FOLD_KEY) === '1'; } catch (e) {}
+    if (collapsed) {
+      panel.classList.add('wbp-collapsed');
+      toggle.textContent = '+';
+    }
+    toggle.addEventListener('click', function (e) {
+      e.stopPropagation();
+      collapsed = !collapsed;
+      panel.classList.toggle('wbp-collapsed', collapsed);
+      toggle.textContent = collapsed ? '+' : '−';
+      try { localStorage.setItem(FOLD_KEY, collapsed ? '1' : '0'); } catch (err) {}
+    });
+
+    /* --- 恢复位置 --- */
+    try {
+      const pos = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
+      if (pos && pos.left && pos.top) {
+        panel.style.left   = pos.left;
+        panel.style.top    = pos.top;
+        panel.style.right  = 'auto';
+        panel.style.bottom = 'auto';
+      }
+    } catch (e) {}
+
+    /* --- 拖拽 --- */
+    let drag = null;
+    head.addEventListener('pointerdown', function (e) {
+      if (e.target.closest('.wbp-toggle')) return;   // 点折叠按钮不拖拽
+      const r = panel.getBoundingClientRect();
+      drag = {
+        id: e.pointerId,
+        sx: e.clientX, sy: e.clientY,
+        ox: r.left,    oy: r.top,
+        w: r.width,    h: r.height
+      };
+      panel.style.left   = r.left + 'px';
+      panel.style.top    = r.top  + 'px';
+      panel.style.right  = 'auto';
+      panel.style.bottom = 'auto';
+      panel.classList.add('wbp-dragging');
+      try { head.setPointerCapture(e.pointerId); } catch (err) {}
+      e.preventDefault();
+    });
+
+    head.addEventListener('pointermove', function (e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      let x = drag.ox + (e.clientX - drag.sx);
+      let y = drag.oy + (e.clientY - drag.sy);
+      x = Math.max(4, Math.min(window.innerWidth  - drag.w - 4, x));
+      y = Math.max(4, Math.min(window.innerHeight - drag.h - 4, y));
+      panel.style.left = x + 'px';
+      panel.style.top  = y + 'px';
+    });
+
+    function endDrag(e) {
+      if (!drag || (e.pointerId !== undefined && e.pointerId !== drag.id)) return;
+      drag = null;
+      panel.classList.remove('wbp-dragging');
+      try {
+        localStorage.setItem(POS_KEY, JSON.stringify({
+          left: panel.style.left,
+          top:  panel.style.top
+        }));
+      } catch (err) {}
+    }
+    head.addEventListener('pointerup', endDrag);
+    head.addEventListener('pointercancel', endDrag);
+
+    /* --- 窗口尺寸变化时把面板拉回视口 --- */
+    window.addEventListener('resize', function () {
+      if (panel.style.left === '') return;
+      const r = panel.getBoundingClientRect();
+      let x = r.left, y = r.top, changed = false;
+      if (r.right  > window.innerWidth)  { x = window.innerWidth  - r.width  - 4; changed = true; }
+      if (r.bottom > window.innerHeight) { y = window.innerHeight - r.height - 4; changed = true; }
+      if (x < 4) { x = 4; changed = true; }
+      if (y < 4) { y = 4; changed = true; }
+      if (changed) {
+        panel.style.left = x + 'px';
+        panel.style.top  = y + 'px';
+      }
+    });
+
+    syncUI();
+  }
+  buildPanel();
+
+  /* ================= 7. 诊断 ================= */
   if (CONFIG.debug) {
     setTimeout(function () {
       const singles = document.querySelectorAll('.weibo-media .single-img');
-      console.log('%c[微博图片放大] 诊断 v1.7', 'color:#ff8200;font-weight:bold');
+      console.log('%c[微博图片放大] 诊断 v1.8', 'color:#ff8200;font-weight:bold');
       console.log('  单图容器数量:', singles.length);
       singles.forEach(function (el, i) {
         if (i >= 3) return;
@@ -262,5 +512,5 @@
     }, 1500);
   }
 
-  console.log('[微博图片放大] 已生效 ✅ v1.7');
+  console.log('[微博图片放大] 已生效 ✅ v1.8');
 })();
