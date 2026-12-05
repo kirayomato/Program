@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         mweibo图片放大
 // @namespace    https://github.com/yourname/weibo-img-big
-// @version      1.8.0
-// @description  放大微博图片，自动替换高清原图，按数量自动分列，修复 single-img 截断，新增列数调节面板
+// @version      1.8.2
+// @description  放大微博图片，自动替换高清原图，按数量自动分列，修复 single-img 截断，新增列数调节面板（图片数≤1时自动隐藏且强制1列）
 // @author       you
 // @match        https://m.weibo.cn/*
 // @grant        none
@@ -14,22 +14,18 @@
 
   /* ================= 可调参数 ================= */
   const CONFIG = {
-    autoColumns: true,   // true=按图片数量自动分列；false=固定用 columns
-    columns: 3,          // autoColumns=false 时生效
-
-    // 图片数量 → 列数 的映射，按需修改
+    autoColumns: true,
+    columns: 3,
     getColumns: function (n) {
-      if (n <= 2) return 1;   // 1-2 张：全宽
-      if (n <= 6) return 2;   // 3-6 张：两列
-      return 3;               // 7 张以上：三列
+      if (n <= 2) return 1;
+      if (n <= 6) return 2;
+      return 3;
     },
-
-    // 高清图源：可选 'large' | 'mw690' | 'original'
     hdLevel: 'mw690',
     borderRadius: '8px',
     objectFit: 'contain',
     considerDPR: true,
-    singleImgFull: true,   // 单图是否撑满容器宽度
+    singleImgFull: true,
     debug: false,
   };
 
@@ -65,14 +61,12 @@
   }
 
   const singleImgCSS = CONFIG.singleImgFull ? `
-    /* 单图父级：解除高度/溢出限制，防止截断 */
     .weibo-media.media-b,
     .weibo-media.media-a {
       max-height: none !important;
       height: auto !important;
       overflow: visible !important;
     }
-    /* 单图容器：高度由图片撑开，不裁剪 */
     .weibo-media .single-img {
       width: 100% !important;
       height: auto !important;
@@ -81,10 +75,9 @@
       padding: 0 !important;
       margin: 0 !important;
       display: block !important;
-      overflow: visible !important;   /* 关键：不再 hidden 裁剪 */
+      overflow: visible !important;
       border-radius: ${CONFIG.borderRadius} !important;
     }
-    /* 单图图片：静态流内、等比撑开容器 */
     .weibo-media .single-img > img,
     .weibo-media .single-img img {
       position: static !important;
@@ -101,7 +94,6 @@
   ` : '';
 
   styleEl.textContent = `
-    /* ---------- 多图列表 ---------- */
     .weibo-media .m-auto-list {
       display: flex !important;
       flex-wrap: wrap !important;
@@ -147,9 +139,7 @@
       object-fit: ${CONFIG.objectFit} !important;
       border-radius: ${CONFIG.borderRadius} !important;
     }
-    /* ---------- 单图 ---------- */
     ${singleImgCSS}
-    /* ---------- 评论配图 ---------- */
     .comment-con-img img {
       max-width: 100% !important;
       height: auto !important;
@@ -175,6 +165,9 @@
       -webkit-tap-highlight-color: transparent;
       backdrop-filter: blur(8px);
       -webkit-backdrop-filter: blur(8px);
+    }
+    #wb-img-big-panel.wbp-hidden {
+      display: none !important;
     }
     #wb-img-big-panel .wbp-head {
       display: flex;
@@ -254,14 +247,34 @@
     const lis = ul.querySelectorAll(':scope > li.wb-img-li');
     const n = lis.length;
     if (!n) { ul.removeAttribute('data-wb-cols'); return; }
-    const cols = CONFIG.autoColumns ? CONFIG.getColumns(n) : CONFIG.columns;
+    // 图片数 ≤ 1 时强制 1 列，避免手动固定列数时单图被切窄
+    const cols = n <= 1
+      ? 1
+      : (CONFIG.autoColumns ? CONFIG.getColumns(n) : CONFIG.columns);
     const colsStr = String(cols);
     if (ul.getAttribute('data-wb-cols') !== colsStr) ul.setAttribute('data-wb-cols', colsStr);
     ul.dataset.wbImgCount = n;
   }
 
+  /* ================= 2.1 面板可见性（图片数 ≤ 1 时隐藏） ================= */
+  function hasMultiImageList() {
+    const uls = document.querySelectorAll('.weibo-media .m-auto-list');
+    for (let i = 0; i < uls.length; i++) {
+      const n = uls[i].querySelectorAll(':scope > li.wb-img-li').length;
+      if (n > 1) return true;
+    }
+    return false;
+  }
+
+  function updatePanelVisibility() {
+    const panel = document.getElementById('wb-img-big-panel');
+    if (!panel) return;
+    panel.classList.toggle('wbp-hidden', !hasMultiImageList());
+  }
+
   function runCols(root) {
     (root || document).querySelectorAll('.weibo-media .m-auto-list').forEach(applyCols);
+    updatePanelVisibility();
   }
 
   /* ================= 3. 高清替换 ================= */
@@ -344,8 +357,12 @@
         const ul = m.target.closest('.m-auto-list');
         if (ul) touchedUls.add(ul);
       }
+      if (m.removedNodes && m.removedNodes.length) {
+        updatePanelVisibility();
+      }
     });
     touchedUls.forEach(applyCols);
+    updatePanelVisibility();
   });
   mo.observe(document.body, { childList: true, subtree: true });
   window.__wbImgBigObserver = mo;
@@ -379,7 +396,6 @@
     const toggle = panel.querySelector('.wbp-toggle');
     const body   = panel.querySelector('.wbp-body');
 
-    /* --- 状态同步 --- */
     function syncUI() {
       panel.querySelectorAll('button[data-wbp-mode]').forEach(function (btn) {
         const m = btn.dataset.wbpMode;
@@ -390,7 +406,6 @@
       });
     }
 
-    /* --- 切换模式 --- */
     function setMode(mode) {
       if (mode === 'auto') {
         CONFIG.autoColumns = true;
@@ -400,7 +415,7 @@
       }
       saveConfig();
       syncUI();
-      runCols();          // 立即重排全部已渲染的图片列表
+      runCols();
     }
 
     body.addEventListener('click', function (e) {
@@ -409,7 +424,6 @@
       setMode(btn.dataset.wbpMode);
     });
 
-    /* --- 折叠 --- */
     let collapsed = false;
     try { collapsed = localStorage.getItem(FOLD_KEY) === '1'; } catch (e) {}
     if (collapsed) {
@@ -424,7 +438,6 @@
       try { localStorage.setItem(FOLD_KEY, collapsed ? '1' : '0'); } catch (err) {}
     });
 
-    /* --- 恢复位置 --- */
     try {
       const pos = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
       if (pos && pos.left && pos.top) {
@@ -435,10 +448,9 @@
       }
     } catch (e) {}
 
-    /* --- 拖拽 --- */
     let drag = null;
     head.addEventListener('pointerdown', function (e) {
-      if (e.target.closest('.wbp-toggle')) return;   // 点折叠按钮不拖拽
+      if (e.target.closest('.wbp-toggle')) return;
       const r = panel.getBoundingClientRect();
       drag = {
         id: e.pointerId,
@@ -479,7 +491,6 @@
     head.addEventListener('pointerup', endDrag);
     head.addEventListener('pointercancel', endDrag);
 
-    /* --- 窗口尺寸变化时把面板拉回视口 --- */
     window.addEventListener('resize', function () {
       if (panel.style.left === '') return;
       const r = panel.getBoundingClientRect();
@@ -495,6 +506,7 @@
     });
 
     syncUI();
+    updatePanelVisibility();
   }
   buildPanel();
 
@@ -502,7 +514,7 @@
   if (CONFIG.debug) {
     setTimeout(function () {
       const singles = document.querySelectorAll('.weibo-media .single-img');
-      console.log('%c[微博图片放大] 诊断 v1.8', 'color:#ff8200;font-weight:bold');
+      console.log('%c[微博图片放大] 诊断 v1.8.2', 'color:#ff8200;font-weight:bold');
       console.log('  单图容器数量:', singles.length);
       singles.forEach(function (el, i) {
         if (i >= 3) return;
@@ -512,5 +524,5 @@
     }, 1500);
   }
 
-  console.log('[微博图片放大] 已生效 ✅ v1.8');
+  console.log('[微博图片放大] 已生效 ✅ v1.8.2');
 })();
