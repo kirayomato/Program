@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站投稿自动填充
 // @namespace    local.bili.upload.autofill
-// @version      1.3.0
-// @description  在 B站创作中心投稿页，按指定 BV 号自动填充相同的标题、简介、标签
+// @version      1.3.1
+// @description  在 B站创作中心投稿页，按指定 BV 号自动填充相同的标题、简介、标签（1.3.1：修复点标签 × 全删、面板关闭后可恢复）
 // @match        https://member.bilibili.com/*
 // @grant        none
 // @run-at       document-idle
@@ -18,6 +18,8 @@
  *
  * 快捷方式：
  *   投稿页 URL 后追加 ?bv=BV1nV4x6CEt4 可自动填充。
+ *   面板右上角 × 只隐藏面板（不再销毁），右下角会显示「填充」悬浮球，点击重新展开；
+ *   也可用快捷键 Alt + Shift + B 随时切换面板显示/隐藏，面板被外部移除时还能重建。
  *
  * 数据来源：B站公开接口，按 BV 号实时拉取标题 / 简介 / 标签，任意 BV 号通用。
  * 填充目标：投稿表单的 标题 input、简介 Quill 编辑器（editor_id=desc_at_editor）、
@@ -36,6 +38,13 @@
  *   5) 视频页上的 BGM/音乐关联标签（如「发现《xxx》」）不属于普通标签接口，不会被填充；
  *   6) 可选把分区改成音乐区（面板下拉：音乐综合/原创音乐/翻唱/VOCALOID·UTAU/演奏/MV/音乐现场，
  *      选「不修改分区」则跳过）；走真实下拉点选（一级「音乐」→ 二级），回读分区显示校验。
+ *
+ * 1.3.1 修复：
+ *   - 后台批量写入时，每个标签对象分配唯一临时 id（数字→负数，字符串→tmp_xxx），
+ *     避免 B站前端按 id 匹配删除时，一次点击把同 id 的全部标签一起删掉；
+ *   - 面板 × 关闭改为 display:none，右下角提供「填充」悬浮球重新展开；
+ *     并提供 Alt+Shift+B 快捷键兜底；
+ *   - batchAddViaModel 增加重复 id 自检，模板里 id 字段识别失败时打告警日志。
  */
 
 (function () {
@@ -73,7 +82,8 @@
         ['keydown', 'mousedown', 'pointerdown', 'touchstart', 'compositionstart'].forEach(function (type) {
             document.addEventListener(type, function (e) {
                 if (!e.isTrusted) return;
-                if (e.target && e.target.closest && e.target.closest('#' + PANEL_ID)) return;
+                if (e.target && e.target.closest &&
+                    (e.target.closest('#' + PANEL_ID) || e.target.closest('#' + PANEL_ID + '-mini'))) return;
                 lastUserEventTs = Date.now();
             }, true);
         });
@@ -373,10 +383,10 @@
     // ---------------- 标签（优先后台写组件模型/方法，兜底才模拟输入） ----------------
     function arrayAsNames(arr) {
         return arr.map(function (it) {
-            if (typeof it === 'string') return it;
+            if (typeof it === 'string') return it.trim();
             if (it && typeof it === 'object') {
                 return String(it.name || it.tag_name || it.tagName || it.tag || it.label ||
-                    it.labelName || it.value || it.text || '');
+                    it.labelName || it.value || it.text || '').trim();
             }
             return '';
         });
@@ -601,16 +611,36 @@
         return false;
     }
 
+    // ★ 1.3.1：唯一临时 id 生成器。
+    // 原实现把所有 id 类字段统一清零，导致后台批量写入的多个标签共享 id=0 / ''，
+    // B站前端按 id 匹配删除时会一次删光所有新标签，Vue v-for :key 也会冲突。
+    // 这里为每个标签分配唯一临时 id：数字字段用负数，字符串字段用 tmp_ 前缀串。
+    // 临时 id 只用于前端渲染/删除匹配，B站提交接口的 tag 参数是逗号分隔的 tag_name 字符串，
+    // 不依赖这个 id，因此不影响提交。
+    var _tmpTagIdSeq = 0;
+    function nextTempTagId(asNumber) {
+        _tmpTagIdSeq += 1;
+        if (asNumber) return -_tmpTagIdSeq;
+        return 'tmp_' + Date.now().toString(36) + '_' + _tmpTagIdSeq;
+    }
+
     function makeTagItem(ref, name) {
         if (ref.kind !== 'objects') return name;
         var tpl = ref.tpl || {};
         var item = {};
-        // 复制模板字段结构（渲染可能依赖），但 id/计数类字段清零，避免和旧 tag 串号
+        // 复制模板字段结构（渲染可能依赖），但 id 类字段分配唯一临时值，避免 id 冲突；
+        // 计数类字段清零，避免和旧 tag 串号。
         for (var k in tpl) {
             if (!Object.prototype.hasOwnProperty.call(tpl, k)) continue;
             var v = tpl[k];
-            if (/id$/i.test(k) || k === 'count' || k === 'is_atten') {
+            if (/id$/i.test(k)) {
+                item[k] = nextTempTagId(typeof v === 'number');
+            } else if (k === 'count' || k === 'is_atten') {
                 item[k] = typeof v === 'string' ? '' : 0;
+            } else if (v && typeof v === 'object') {
+                // 嵌套对象/数组深拷贝，避免多个标签共享同一引用导致联动修改
+                try { item[k] = JSON.parse(JSON.stringify(v)); }
+                catch (e) { item[k] = v; }
             } else {
                 item[k] = v;
             }
@@ -655,6 +685,28 @@
                 failNames.push(p.name);
             }
         });
+
+        // ★ 1.3.1：重复 id 自检。
+        // 如果模板里的 id 字段名不在 /id$/i 覆盖范围（如 tid/seq），或模板为空导致 item 是纯字符串，
+        // 批量写入后仍可能出现重复 id → 点击 × 全删。这里打告警，方便排查。
+        (function () {
+            var seen = {};
+            var dup = [];
+            pushed.forEach(function (p) {
+                if (!p.item || typeof p.item !== 'object') return;
+                for (var k in p.item) {
+                    if (!Object.prototype.hasOwnProperty.call(p.item, k)) continue;
+                    if (!/id$/i.test(k)) continue;
+                    var val = p.item[k];
+                    if (val === 0 || val === '' || val == null) continue;
+                    var key = k + '=' + String(val);
+                    if (seen[key]) dup.push(key);
+                    else seen[key] = true;
+                }
+            });
+            if (dup.length) log('警告：批量写入后存在重复 id，点击 × 可能误伤多个标签：', dup);
+        })();
+
         log('模型批量写入：成功', okNames, '回滚', failNames);
         return { okNames: okNames, failNames: failNames };
     }
@@ -1114,6 +1166,40 @@
     function buildPanel() {
         var old = document.getElementById(PANEL_ID);
         if (old) old.remove();
+        var oldMini = document.getElementById(PANEL_ID + '-mini');
+        if (oldMini) oldMini.remove();
+
+        // ★ 1.3.1：折叠后用于恢复的小悬浮球，默认隐藏；面板关闭时显示
+        var mini = document.createElement('div');
+        mini.id = PANEL_ID + '-mini';
+        mini.textContent = '填充';
+        mini.title = '投稿自动填充（点击展开面板，Alt+Shift+B 切换）';
+        mini.style.cssText = [
+            'position:fixed',
+            'bottom:24px',
+            'right:16px',
+            'z-index:2147483647',
+            'width:46px',
+            'height:46px',
+            'border-radius:50%',
+            'background:#00a1d6',
+            'color:#fff',
+            'display:none',
+            'align-items:center',
+            'justify-content:center',
+            'cursor:pointer',
+            'font:12px/1.2 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif',
+            'box-shadow:0 2px 8px rgba(0,0,0,.25)',
+            'user-select:none',
+            'text-align:center'
+        ].join(';');
+        mini.addEventListener('click', function () {
+            var p = document.getElementById(PANEL_ID);
+            var m = document.getElementById(PANEL_ID + '-mini');
+            if (p) p.style.display = '';
+            if (m) m.style.display = 'none';
+        });
+        document.body.appendChild(mini);
 
         var panel = document.createElement('div');
         panel.id = PANEL_ID;
@@ -1135,7 +1221,8 @@
         panel.innerHTML =
             '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">' +
             '  <b style="font-size:14px">投稿自动填充</b>' +
-            '  <span id="' + PANEL_ID + '-close" style="cursor:pointer;color:#999;font-size:16px;line-height:1">&times;</span>' +
+            '  <span id="' + PANEL_ID + '-close" title="隐藏面板（右下角悬浮球可恢复，Alt+Shift+B 快捷切换）" ' +
+            '        style="cursor:pointer;color:#999;font-size:16px;line-height:1">&times;</span>' +
             '</div>' +
             '<input id="' + PANEL_ID + '-bv" type="text" placeholder="BV号或视频链接，如 BV1nV4x6CEt4" ' +
             '  style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #dcdfe6;border-radius:6px;outline:none">' +
@@ -1165,8 +1252,12 @@
 
         document.body.appendChild(panel);
 
+        // ★ 1.3.1：× 不再是销毁，而是隐藏 + 显示悬浮球
         panel.querySelector('#' + PANEL_ID + '-close').addEventListener('click', function () {
-            panel.remove();
+            var p = document.getElementById(PANEL_ID);
+            var m = document.getElementById(PANEL_ID + '-mini');
+            if (p) p.style.display = 'none';
+            if (m) m.style.display = 'flex';
         });
         panel.querySelector('#' + PANEL_ID + '-run').addEventListener('click', function () {
             run();
@@ -1306,6 +1397,24 @@
         buildPanel();
         trackUserActivity();
         log('面板已加载');
+
+        // ★ 1.3.1：Alt + Shift + B 切换面板显示/隐藏；面板被外部移除时还能重建
+        document.addEventListener('keydown', function (e) {
+            if (!(e.altKey && e.shiftKey && (e.key === 'B' || e.key === 'b'))) return;
+            var p = document.getElementById(PANEL_ID);
+            var m = document.getElementById(PANEL_ID + '-mini');
+            if (!p) {
+                buildPanel();
+                return;
+            }
+            if (p.style.display === 'none') {
+                p.style.display = '';
+                if (m) m.style.display = 'none';
+            } else {
+                p.style.display = 'none';
+                if (m) m.style.display = 'flex';
+            }
+        }, true);
 
         // 支持 .../upload/video/frame?bv=BVxxx 自动填充
         var q = parseBvid(location.search || '');
