@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站投稿自动填充
 // @namespace    local.bili.upload.autofill
-// @version      1.3.2
-// @description  在 B站创作中心投稿页，按指定 BV 号自动填充相同的标题、简介、标签（1.3.2：分区选择兼容新版 .drop-list-v2 类名）
+// @version      1.3.5
+// @description  在 B站创作中心投稿页，按指定 BV 号自动填充相同的标题、简介、标签（1.3.5：修复简介 DOM 已填但提交为空）
 // @match        https://member.bilibili.com/*
 // @grant        none
 // @run-at       document-idle
@@ -12,14 +12,22 @@
  * 用法一（推荐，Tampermonkey 常驻）：
  *   安装本脚本后打开 https://member.bilibili.com/platform/upload/video/frame
  *   右上角面板输入 BV 号（或整条视频链接）→ 点「填充」。
+ * 1.3.5 简介修复：
+ *   - execCommand 优先（走完整用户输入链路，Vue 模型必然同步）；
+ *   - 写入后派发 input 事件 + blur 编辑器 + sleep 400ms，等 B 站封装的 debounce/blur 同步完成；
+ *   - Quill API / innerHTML 降级为兜底策略；
+ *   - 每条策略成功后都调用 notifyVue() 统一同步。
  *
  * 用法二（免安装）：
  *   打开投稿页 → F12 → Console → 粘贴本文件全部内容 → 回车，其余同上。
+ * 1.3.4 简介修复：setContents(Delta,'user') 取代无效的 updateContents([])；
+ *   比对去尾 \n；Quill 实例查找扩展到 ql.parentElement.__quill；2000 字截断。
  *
  * 快捷方式：
  *   投稿页 URL 后追加 ?bv=BV1nV4x6CEt4 可自动填充。
  *   面板右上角 × 只隐藏面板（不再销毁），右下角会显示「填充」悬浮球，点击重新展开；
  *   也可用快捷键 Alt + Shift + B 随时切换面板显示/隐藏，面板被外部移除时还能重建。
+ * 1.3.3 标签修复：makeTagItem 写入全部名称字段；空数组不再走模型批量写入；缺 id 时补唯一 id。
  *
  * 数据来源：B站公开接口，按 BV 号实时拉取标题 / 简介 / 标签，任意 BV 号通用。
  * 填充目标：投稿表单的 标题 input、简介 Quill 编辑器（editor_id=desc_at_editor）、
@@ -51,6 +59,7 @@
  *   - 面板定位项优先使用 title 属性，一级点击后重新取面板并轮询等待二级出现；
  *   - 打开面板时不再误触发关闭已打开的下拉；
  *   - findPartitionController 增加 .selector-container 兜底（无 .form-item 包裹时也能找到）。
+ * 1.3.2 分区修复：兼容新版 .drop-list-v2-container / .drop-list-v2-item / .item-cont-main。
  */
 
 (function () {
@@ -58,6 +67,7 @@
 
     // ---------------- 常量 ----------------
     var TITLE_MAX_LEN = 80;
+    var DESC_MAX_LEN = 2000;
     var TAG_MAX_LEN = 20;
     var TAG_LIMIT = 10;
     var FORM_WAIT_MS = 90000;
@@ -237,28 +247,36 @@
         return { ok: ok, msg: ok ? '标题已填充' : '标题输入框未接受该值', truncated: truncated };
     }
 
-    // ---------------- 简介（Quill） ----------------
+    // ---------------- 简介（Quill，1.3.5） ----------------
+
+    // 去尾空白 + 折叠多余空行，用于比对
+    function squash(s) {
+        return normalize(s).replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').replace(/\n+$/, '');
+    }
+
     function findQuillInstance(container) {
         var ql = container.querySelector('.ql-editor');
-        // 1) Quill 自带注册表
-        if (window.Quill && typeof window.Quill.find === 'function') {
-            try {
-                var q = window.Quill.find(ql) || window.Quill.find(container);
-                if (q && typeof q.setText === 'function') return q;
-            } catch (e) { /* ignore */ }
-        }
-        // 2) DOM 上的 __quill
-        var nodes = [container, ql, container.querySelector('.ql-container'), container.parentElement];
-        for (var i = 0; i < nodes.length; i++) {
-            var n = nodes[i];
+        var editorNode = ql && ql.parentElement ? ql.parentElement : null;
+        var candidates = [ql, editorNode, container, container.parentElement];
+
+        for (var i = 0; i < candidates.length; i++) {
+            var n = candidates[i];
             if (n && n.__quill && typeof n.__quill.setText === 'function') return n.__quill;
         }
-        // 3) Vue 组件树上找 quill 实例
+        if (window.Quill && typeof window.Quill.find === 'function') {
+            for (var j = 0; j < candidates.length; j++) {
+                if (!candidates[j]) continue;
+                try {
+                    var q = window.Quill.find(candidates[j]);
+                    if (q && typeof q.setText === 'function') return q;
+                } catch (e) { /* ignore */ }
+            }
+        }
         var seen = [];
         function scanVm(vm, depth) {
-            if (!vm || depth > 6 || seen.indexOf(vm) >= 0) return null;
+            if (!vm || depth > 7 || seen.indexOf(vm) >= 0) return null;
             seen.push(vm);
-            var keys = ['quill', 'editor', '_editor', 'quillEditor', 'quillInstance'];
+            var keys = ['quill', 'editor', '_editor', 'quillEditor', 'quillInstance', '_quill'];
             for (var k = 0; k < keys.length; k++) {
                 var v = vm[keys[k]];
                 if (v && typeof v.setText === 'function' && typeof v.getContents === 'function') return v;
@@ -294,53 +312,77 @@
         return null;
     }
 
-    // 比对用：折行空白（Quill 空段落会让 innerText 膨胀出多余 \n，源文本行数对不上）
-    function squash(s) {
-        return normalize(s).replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n');
-    }
-
     function descDomText(ql, quill) {
-        // 优先读 Quill 模型文本（与 setText 写入的完全一致），innerText 仅兜底
         if (quill && typeof quill.getText === 'function') {
-            try {
-                return normalize(quill.getText());
-            } catch (e) { /* ignore */ }
+            try { return normalize(quill.getText()); } catch (e) { /* ignore */ }
         }
         return normalize(ql.innerText || ql.textContent || '');
     }
 
-    function fillDesc(text) {
+    function buildDelta(QuillCtor, text) {
+        var Delta = null;
+        try {
+            if (QuillCtor && typeof QuillCtor.import === 'function') {
+                Delta = QuillCtor.import('delta');
+            }
+        } catch (e) { /* ignore */ }
+        if (!Delta && window.Quill && typeof window.Quill.import === 'function') {
+            try { Delta = window.Quill.import('delta'); } catch (e) { /* ignore */ }
+        }
+        if (!Delta) return null;
+        var delta = new Delta();
+        String(text).split('\n').forEach(function (line) {
+            if (line) delta.insert(line);
+            delta.insert('\n');
+        });
+        return delta;
+    }
+
+    // ★ 1.3.5：通知 Vue 同步——派发 input 事件 + blur + 等 debounce
+    async function notifyVueAfterDescWrite(ql) {
+        try {
+            ql.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+        } catch (e) { /* ignore */ }
+        await sleep(80);
+        try {
+            // 有些 Vue 封装监听 blur 才回写，主动 blur 一下
+            var ae = document.activeElement;
+            if (ae === ql || (ql.contains && ql.contains(ae))) {
+                ql.blur();
+            }
+        } catch (e) { /* ignore */ }
+        // 等待 B 站封装的 debounce（通常 200~300ms）完成 v-model 回写
+        await sleep(320);
+    }
+
+    async function fillDesc(text) {
         var container = findDescContainer();
         if (!container) return { ok: false, msg: '未找到简介编辑器', strategy: 'none' };
         var ql = container.querySelector('.ql-editor');
         if (!ql) return { ok: false, msg: '未找到简介编辑区', strategy: 'none' };
 
         var want = normalize(text);
-        var wantSoft = squash(text);
+        if (want.length > DESC_MAX_LEN) {
+            want = want.slice(0, DESC_MAX_LEN);
+            log('简介超 ' + DESC_MAX_LEN + ' 字上限，已截断');
+        }
+
         var quill = findQuillInstance(container);
+        log('简介 Quill 实例：', quill ? '找到' : '未找到',
+            '；ql.__quill=', !!(ql && ql.__quill),
+            '；ql.parentElement.__quill=', !!(ql && ql.parentElement && ql.parentElement.__quill));
 
-        function descOk(got) {
-            return got === want || squash(got) === wantSoft;
+        function descOk(got) { return squash(got) === squash(want); }
+        function snapshot() {
+            return {
+                txt: descDomText(ql, quill),
+                blank: ql.classList.contains('ql-blank')
+            };
         }
 
-        // 策略 1：Quill 实例 setText（模型层写入，最稳）
-        if (quill && typeof quill.setText === 'function') {
-            try {
-                quill.setText(text);
-                // 以 user 源补一次空 update，兜底只监听 user 源的 Vue 封装
-                if (typeof quill.updateContents === 'function') quill.updateContents([], 'user');
-                var got = descDomText(ql, quill);
-                if (descOk(got)) {
-                    log('简介填充（Quill setText）成功');
-                    return { ok: true, msg: '简介已填充', strategy: 'quill' };
-                }
-                log('简介 Quill setText 后文本不一致，继续尝试其他策略。回读=', JSON.stringify(got));
-            } catch (e) {
-                log('Quill setText 失败：', e);
-            }
-        }
-
-        // 策略 2：execCommand insertText（触发编辑器原生编辑链路，仅此步需要焦点，用完立即归还）
+        // ★ 1.3.5：策略 1 —— execCommand 优先。
+        // 走完整的浏览器输入事件链路（input → Quill text-change → Vue v-model），
+        // 从根上保证提交时读到的是这份新文本。
         try {
             var prevActive = document.activeElement;
             ql.focus();
@@ -349,35 +391,86 @@
             range.selectNodeContents(ql);
             sel.removeAllRanges();
             sel.addRange(range);
-            var inserted = document.execCommand('insertText', false, text);
-            if (prevActive && prevActive !== ql && typeof prevActive.focus === 'function') {
-                try { prevActive.focus(); } catch (e2) { /* ignore */ }
+            await sleep(60);
+            // 若已有内容，先清空
+            if (!ql.classList.contains('ql-blank')) {
+                try { document.execCommand('delete', false, null); } catch (e) { /* ignore */ }
+                await sleep(80);
             }
-            if (inserted) {
-                var got2 = descDomText(ql, quill);
-                if (descOk(got2)) {
-                    log('简介填充（execCommand）成功');
-                    return { ok: true, msg: '简介已填充', strategy: 'execCommand' };
-                }
-                log('execCommand 后文本不一致。回读=', JSON.stringify(got2));
+            // 重新 select all 确保插入点正确
+            var range2 = document.createRange();
+            range2.selectNodeContents(ql);
+            sel.removeAllRanges();
+            sel.addRange(range2);
+            var inserted = document.execCommand('insertText', false, want);
+            await notifyVueAfterDescWrite(ql);
+            // 归还焦点
+            if (prevActive && prevActive !== ql && prevActive !== document.body &&
+                typeof prevActive.focus === 'function') {
+                try { prevActive.focus(); } catch (e) { /* ignore */ }
             }
+            var s1 = snapshot();
+            if (inserted && !s1.blank && descOk(s1.txt)) {
+                log('简介填充（execCommand）成功');
+                return { ok: true, msg: '简介已填充', strategy: 'execCommand' };
+            }
+            log('execCommand 回读不一致：inserted=', inserted, 'blank=', s1.blank,
+                'txt=', JSON.stringify(s1.txt));
         } catch (e) {
             log('execCommand 失败：', e);
         }
 
-        // 策略 3：直接写 DOM（可能不回写模型，仅兜底）
+        // 策略 2：Quill setContents(Delta, 'user')（模型写入，但需额外事件让 Vue 同步）
+        if (quill && typeof quill.setContents === 'function') {
+            try {
+                var Delta = buildDelta(quill.constructor, want);
+                if (Delta) {
+                    quill.setContents(Delta, 'user');
+                } else if (typeof quill.setText === 'function') {
+                    quill.setText(want, 'user');
+                }
+                await notifyVueAfterDescWrite(ql);
+                var s2 = snapshot();
+                if (!s2.blank && descOk(s2.txt)) {
+                    log('简介填充（Quill setContents）成功');
+                    return { ok: true, msg: '简介已填充', strategy: 'quill-setContents' };
+                }
+                log('Quill setContents 回读不一致：blank=', s2.blank, 'txt=', JSON.stringify(s2.txt));
+            } catch (e) {
+                log('Quill setContents 失败：', e);
+            }
+        }
+
+        // 策略 3：Quill setText
+        if (quill && typeof quill.setText === 'function') {
+            try {
+                quill.setText(want, 'user');
+                await notifyVueAfterDescWrite(ql);
+                var s3 = snapshot();
+                if (!s3.blank && descOk(s3.txt)) {
+                    log('简介填充（Quill setText）成功');
+                    return { ok: true, msg: '简介已填充', strategy: 'quill-setText' };
+                }
+                log('Quill setText 回读不一致：blank=', s3.blank, 'txt=', JSON.stringify(s3.txt));
+            } catch (e) {
+                log('Quill setText 失败：', e);
+            }
+        }
+
+        // 策略 4：直接写 DOM（最兜底，可能不回写模型）
         try {
-            var html = String(text).split('\n').map(function (line) {
+            var html = String(want).split('\n').map(function (line) {
                 return '<p>' + (line ? line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') : '<br>') + '</p>';
             }).join('');
             ql.innerHTML = html;
-            ql.dispatchEvent(new Event('input', { bubbles: true }));
-            var got3 = descDomText(ql, quill);
-            var ok3 = descOk(got3);
-            log(ok3 ? '简介填充（innerHTML）成功' : '简介 innerHTML 后仍不一致', JSON.stringify(got3));
+            ql.classList.remove('ql-blank');
+            await notifyVueAfterDescWrite(ql);
+            var s4 = snapshot();
+            var ok4 = !s4.blank && descOk(s4.txt);
+            log(ok4 ? '简介填充（innerHTML）成功' : '简介 innerHTML 后仍不一致', JSON.stringify(s4.txt));
             return {
-                ok: ok3,
-                msg: ok3 ? '简介已填充（DOM 方式）' : '简介填充可能不完整，请手动核对',
+                ok: ok4,
+                msg: ok4 ? '简介已填充（DOM 方式，请核对）' : '简介填充可能不完整，请手动核对',
                 strategy: 'innerHTML'
             };
         } catch (e) {
@@ -386,7 +479,7 @@
         }
     }
 
-    // ---------------- 标签（优先后台写组件模型/方法，兜底才模拟输入） ----------------
+    // ---------------- 标签 ----------------
     function arrayAsNames(arr) {
         return arr.map(function (it) {
             if (typeof it === 'string') return it.trim();
@@ -617,12 +710,9 @@
         return false;
     }
 
-    // ★ 1.3.1：唯一临时 id 生成器。
-    // 原实现把所有 id 类字段统一清零，导致后台批量写入的多个标签共享 id=0 / ''，
-    // B站前端按 id 匹配删除时会一次删光所有新标签，Vue v-for :key 也会冲突。
-    // 这里为每个标签分配唯一临时 id：数字字段用负数，字符串字段用 tmp_ 前缀串。
-    // 临时 id 只用于前端渲染/删除匹配，B站提交接口的 tag 参数是逗号分隔的 tag_name 字符串，
-    // 不依赖这个 id，因此不影响提交。
+    var TAG_NAME_KEYS = ['name', 'tag_name', 'tagName', 'tag', 'label', 'labelName', 'value', 'text'];
+    var TAG_ID_KEYS = ['id', 'tag_id', 'tagId', 'tid'];
+
     var _tmpTagIdSeq = 0;
     function nextTempTagId(asNumber) {
         _tmpTagIdSeq += 1;
@@ -651,12 +741,21 @@
                 item[k] = v;
             }
         }
-        item[ref.nameKey || 'name'] = name;
+        TAG_NAME_KEYS.forEach(function (k) { item[k] = name; });
+        var hasId = Object.keys(item).some(function (k) {
+            return /id$/i.test(k) && item[k] != null && item[k] !== '';
+        });
+        if (!hasId) {
+            TAG_ID_KEYS.forEach(function (k) {
+                if (!(k in item)) item[k] = nextTempTagId(true);
+            });
+        }
         return item;
     }
 
     // 探针：向候选数组写入一个名字，验证 chip 真的渲染出来；失败回滚并试下一个候选
     async function probeRef(ref, name) {
+        if (ref.kind !== 'objects') return false;
         var arr = ref.obj[ref.key];
         if (!Array.isArray(arr)) return false;
         var item = makeTagItem(ref, name);
@@ -671,6 +770,7 @@
 
     // 一次性批量写数据模型：全部一次 push + 一次校验；未生效的逐个回滚
     async function batchAddViaModel(ref, names) {
+        if (ref.kind !== 'objects') return { okNames: [], failNames: names.slice() };
         var arr = ref.obj[ref.key];
         if (!Array.isArray(arr) || !names.length) return { okNames: [], failNames: names.slice() };
         var pushed = names.map(function (n) {
@@ -723,6 +823,7 @@
             try {
                 var ret = cands[i].vm[cands[i].fnName](name);
                 if (ret && typeof ret.then === 'function') await ret; // 方法可能是 async，rejection 也要收
+                if (ret && typeof ret.then === 'function') await ret;
             } catch (e) {
                 log('组件方法', cands[i].fnName, '调用异常：', e && e.message ? e.message : e);
                 continue;
@@ -850,6 +951,7 @@
             fireClick(closeBtn);
             await sleep(220);
             if (getExistingTagNames().length < cntBefore) continue; // 有进展
+            if (getExistingTagNames().length < cntBefore) continue;
             stuck[target.name] = true;
             log('点击关闭未生效，跳过：', target.name);
         }
@@ -869,7 +971,7 @@
         var chipNames = getExistingTagNames();
         var candidates = collectTagArrayCandidates(vms, chipNames);
         var methodCands = findTagAddMethod(vms);
-        log('标签写入通道：候选数组', candidates.map(function (c) { return c.key; }),
+        log('标签写入通道：候选数组', candidates.map(function (c) { return c.key + '(' + c.kind + ')'; }),
             '候选方法', methodCands.map(function (c) { return c.fnName; }),
             '；已有标签：', chipNames);
 
@@ -932,6 +1034,10 @@
         if (rest.length) {
             if (!activeRef) {
                 for (var ci = 0; ci < candidates.length && rest.length; ci++) {
+                    if (candidates[ci].kind !== 'objects') {
+                        log('候选数组', candidates[ci].key, '非对象模板（数组为空或元素是字符串），跳过模型写入');
+                        continue;
+                    }
                     try {
                         if (await probeRef(candidates[ci], rest[0])) {
                             activeRef = candidates[ci];
@@ -1415,7 +1521,7 @@
 
                 if (!stopRequested && await waitUserIdle('简介填充')) {
                     try {
-                        p2 = fillDesc(meta.desc);
+                        p2 = await fillDesc(meta.desc);
                     } catch (e) {
                         log('简介填充异常：', e);
                         p2 = { ok: false, msg: '简介填充异常: ' + ((e && e.message) || e) };
