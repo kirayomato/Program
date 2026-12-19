@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站投稿自动填充
 // @namespace    local.bili.upload.autofill
-// @version      1.3.1
-// @description  在 B站创作中心投稿页，按指定 BV 号自动填充相同的标题、简介、标签（1.3.1：修复点标签 × 全删、面板关闭后可恢复）
+// @version      1.3.2
+// @description  在 B站创作中心投稿页，按指定 BV 号自动填充相同的标题、简介、标签（1.3.2：分区选择兼容新版 .drop-list-v2 类名）
 // @match        https://member.bilibili.com/*
 // @grant        none
 // @run-at       document-idle
@@ -45,6 +45,12 @@
  *   - 面板 × 关闭改为 display:none，右下角提供「填充」悬浮球重新展开；
  *     并提供 Alt+Shift+B 快捷键兜底；
  *   - batchAddViaModel 增加重复 id 自检，模板里 id 字段识别失败时打告警日志。
+ * 1.3.2 修复：
+ *   - 分区选择兼容新版 .drop-list-v2-container / .drop-list-v2-item / .item-cont-main
+ *     类名，同时保留旧版 .drop-container / .drop-f-item / .f-item-content 兜底；
+ *   - 面板定位项优先使用 title 属性，一级点击后重新取面板并轮询等待二级出现；
+ *   - 打开面板时不再误触发关闭已打开的下拉；
+ *   - findPartitionController 增加 .selector-container 兜底（无 .form-item 包裹时也能找到）。
  */
 
 (function () {
@@ -1011,16 +1017,43 @@
         };
     }
 
-    // ---------------- 分区 ----------------
+    // ---------------- 分区（1.3.2：兼容新版 .drop-list-v2 类名） ----------------
     var PARTITION_FIRST = '音乐';
 
+    function textOf(el) {
+        return el ? (el.textContent || '').replace(/\s/g, '') : '';
+    }
+
+    function isElVisible(el) {
+        if (!el) return false;
+        if (el.getClientRects().length === 0) return false;
+        var st = null;
+        try { st = window.getComputedStyle(el); } catch (e) { /* ignore */ }
+        if (st && (st.visibility === 'hidden' || st.display === 'none')) return false;
+        return true;
+    }
+
+    // 新版：.selector-container 里带 .select-controller + 下拉项；
+    // 兜底：老逻辑 .form-item 里标题为「分区」
     function findPartitionController() {
+        // 1) 老逻辑：.form-item + 标题「分区」
         var items = Array.prototype.slice.call(document.querySelectorAll('.form-item'));
         for (var i = 0; i < items.length; i++) {
             var h = items[i].querySelector('.section-title-content-main');
             if (!h || h.textContent.replace(/\s/g, '') !== '分区') continue;
             var ctrl = items[i].querySelector('.select-controller');
             if (ctrl) return ctrl;
+        }
+        // 2) 兜底：.selector-container 的下拉里含「音乐」项的
+        var containers = Array.prototype.slice.call(document.querySelectorAll('.selector-container'));
+        for (var j = 0; j < containers.length; j++) {
+            var hasMusic = containers[j].querySelector(
+                '.drop-list-v2-item[title="音乐"], .drop-f-item[title="音乐"]'
+            );
+            if (hasMusic) {
+                var ctrl2 = containers[j].querySelector('.select-controller');
+                if (ctrl2) return ctrl2;
+            }
         }
         return null;
     }
@@ -1030,22 +1063,53 @@
         return el ? (el.textContent || '').trim() : '';
     }
 
+    // 可见的下拉面板：新版 .drop-list-v2-container 优先，旧版 .drop-container 兜底
     function visibleDropPanel() {
-        var panels = Array.prototype.slice.call(document.querySelectorAll('.drop-container'));
-        for (var i = 0; i < panels.length; i++) {
-            // getClientRects 对 position:fixed 的下拉同样有效（offsetParent 会是 null）
-            if (panels[i].getClientRects().length > 0) return panels[i];
+        var sels = ['.drop-list-v2-container', '.drop-container'];
+        var all = [];
+        for (var s = 0; s < sels.length; s++) {
+            var list = document.querySelectorAll(sels[s]);
+            for (var i = 0; i < list.length; i++) all.push(list[i]);
         }
-        return panels[0] || null;
+        for (var j = 0; j < all.length; j++) {
+            if (isElVisible(all[j])) return all[j];
+        }
+        return null;
     }
 
-    function textOf(el) {
-        return el ? (el.textContent || '').replace(/\s/g, '') : '';
+    // 取一项的主文本：新版 .item-cont-main，旧版 .f-item-content / .item-main
+    function pickItemText(el) {
+        var inner = el.querySelector('.item-cont-main') ||
+            el.querySelector('.f-item-content') ||
+            el.querySelector('.item-main');
+        return textOf(inner || el);
     }
 
-    // 点击最内层子元素，事件冒泡到项本身，兼容处理器挂在内层或外层的写法
-    function fireClickDeep(item, innerSel) {
-        fireClick(item.querySelector(innerSel) || item);
+    // 取一项的定位名：优先 title 属性（新版 .drop-list-v2-item 自带 title），
+    // 没有则退回主文本
+    function pickItemKey(el) {
+        var t = el && el.getAttribute && el.getAttribute('title');
+        if (t) return t.replace(/\s/g, '');
+        return pickItemText(el);
+    }
+
+    function isItemSelected(el) {
+        return el.classList.contains('drop-list-v2-item-selected') ||
+            el.classList.contains('drop-f-item-selected') ||
+            el.classList.contains('drop-t-item-selected');
+    }
+
+    // 点击最内层子元素，事件冒泡到项本身，兼容处理器挂在内层或外层的写法；
+    // 支持逗号分隔多个选择器
+    function fireClickDeep(item, selCsv) {
+        var sels = String(selCsv || '').split(',');
+        for (var i = 0; i < sels.length; i++) {
+            var s = sels[i].trim();
+            if (!s) continue;
+            var inner = item.querySelector(s);
+            if (inner) { fireClick(inner); return; }
+        }
+        fireClick(item);
     }
 
     function fireHover(el) {
@@ -1071,53 +1135,66 @@
             return { ok: true, msg: '分区: ' + cur + '（已是）' };
         }
 
+        // ★ 只在面板不可见时才点击 controller，避免把已打开的面板关掉
         var panel = visibleDropPanel();
-        if (!panel || !panel.querySelector('.drop-f-item')) {
+        if (!panel) {
             fireClick(ctrl);
             await sleep(350);
             panel = visibleDropPanel();
         }
-        if (!panel || !panel.querySelector('.drop-f-item')) {
+        if (!panel) {
             closeDrop();
             return { ok: false, msg: '分区: 下拉面板未打开' };
         }
 
-        // 一级分区
-        var fItems = Array.prototype.slice.call(panel.querySelectorAll('.drop-f-item'));
-        var fHit = null;
-        for (var i = 0; i < fItems.length; i++) {
-            var ft = textOf(fItems[i].querySelector('.f-item-content') || fItems[i]);
-            if (ft === PARTITION_FIRST) { fHit = fItems[i]; break; }
-        }
-        if (!fHit) {
-            log('一级分区未找到「音乐」，现有：', fItems.map(function (el) {
-                return textOf(el.querySelector('.f-item-content') || el);
-            }));
-            closeDrop();
-            return { ok: false, msg: '分区: 找不到「音乐」' };
-        }
-        if (!fHit.classList.contains('drop-f-item-selected')) {
-            fireHover(fHit);
-            fireClickDeep(fHit, '.f-item-content');
-            await sleep(420);
+        function dumpPanelItems(p) {
+            return Array.prototype.slice.call(
+                p.querySelectorAll('.drop-list-v2-item, .drop-f-item, .drop-t-item')
+            ).map(pickItemKey);
         }
 
-        // 二级分区
-        var tItems = Array.prototype.slice.call(panel.querySelectorAll('.drop-t-item'));
-        var subHit = null;
-        for (var j = 0; j < tItems.length; j++) {
-            var mt = textOf(tItems[j].querySelector('.item-main') || tItems[j]);
-            if (mt === subName) { subHit = tItems[j]; break; }
+        // 在指定面板里按 key 找到并点击一项
+        async function clickItemByName(p, name, waitMs) {
+            var items = Array.prototype.slice.call(
+                p.querySelectorAll('.drop-list-v2-item, .drop-f-item, .drop-t-item')
+            );
+            var hit = null;
+            for (var i = 0; i < items.length; i++) {
+                if (pickItemKey(items[i]) === name) { hit = items[i]; break; }
+            }
+            if (!hit) return false;
+            if (!isItemSelected(hit)) fireHover(hit);
+            fireClickDeep(hit, '.item-cont-main, .f-item-content, .item-main');
+            if (waitMs) await sleep(waitMs);
+            return true;
         }
-        if (!subHit) {
-            log('二级分区未找到「' + subName + '」，现有：', tItems.map(function (el) {
-                return textOf(el.querySelector('.item-main') || el);
-            }));
+
+        // ---- 一级分区 ----
+        var firstOk = await clickItemByName(panel, PARTITION_FIRST, 500);
+        if (!firstOk) {
+            log('一级分区「' + PARTITION_FIRST + '」未找到，现有：', dumpPanelItems(panel));
             closeDrop();
-            return { ok: false, msg: '分区: 「音乐」下找不到「' + subName + '」' };
+            return { ok: false, msg: '分区: 找不到「' + PARTITION_FIRST + '」' };
         }
-        fireClickDeep(subHit, '.item-main');
-        await sleep(420);
+
+        // 点击一级后，面板内容可能被替换（展开二级）：重新取面板
+        panel = visibleDropPanel() || panel;
+
+        // ---- 二级分区：等它出现，最多等 1 秒 ----
+        var hasSub = false;
+        for (var w = 0; w < 5; w++) {
+            var namesNow = dumpPanelItems(panel);
+            if (namesNow.indexOf(subName) >= 0) { hasSub = true; break; }
+            await sleep(200);
+        }
+
+        if (hasSub) {
+            await clickItemByName(panel, subName, 420);
+        } else {
+            // 没找到二级：可能是新版单层扁平结构（点了"音乐"就算设完），
+            // 也可能二级面板尚未展开；具体以回读显示为准
+            log('未找到二级分区「' + subName + '」，面板现有：', dumpPanelItems(panel));
+        }
 
         var now = partitionDisplay(ctrl);
         if (now.indexOf(subName) >= 0) {
@@ -1126,7 +1203,7 @@
         }
         if (now.indexOf(PARTITION_FIRST) >= 0) {
             log('分区已切到音乐区（显示：' + now + '），二级未确认');
-            return { ok: true, msg: '分区: ' + now };
+            return { ok: true, msg: '分区: ' + now + '（二级未确认）' };
         }
         closeDrop();
         return { ok: false, msg: '分区: 设置后显示仍为「' + now + '」' };
